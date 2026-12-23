@@ -1,23 +1,5 @@
-// Waypoints for Horizon: N makes a waypoint where you stand, M lists them.
-// Each waypoint has a name, a colour and a dimension, can be hidden, edited
-// or deleted, and shows its name and distance in the world while visible.
-// Dying leaves a waypoint where it happened, unless that is turned off.
-// Waypoints are kept per world (single player) and per server address.
-// This file is both the mod's Cargo library (its tests) and the module the
-// bundle adds to the game; it uses only std, and the hooks hand it plain data.
-use std::cell::RefCell;
-use std::path::PathBuf;
-
-/// The mod's id (its data folder and its keys' lines), name and version.
-pub const ID: &str = "waypoints";
-pub const NAME: &str = "Waypoints";
-pub const VERSION: &str = "1.1.2";
-pub const DESCRIPTION: &str = "N creates a waypoint, M lists them: hide, edit, recolour or delete them. Visible waypoints show their name and distance in the world, and dying can leave one where you died.";
-/// The keys' names and defaults (`key.waypoints.create` in `horizon-mods.txt`).
-pub const KEY_CREATE: &str = "create";
-pub const KEY_LIST: &str = "list";
-pub const DEFAULT_CREATE: &str = "key.keyboard.n";
-pub const DEFAULT_LIST: &str = "key.keyboard.m";
+//! Everything the mod does, without the game: the waypoints, the two screens, the labels and the
+//! death waypoints. The hooks in `lib.rs` hand it plain data and draw what it answers.
 
 pub const OVERWORLD: &str = "minecraft:overworld";
 pub const NETHER: &str = "minecraft:the_nether";
@@ -73,17 +55,6 @@ pub type Spot = (String, [i32; 3]);
 pub struct Here {
     pub pos: [f64; 3],
     pub dimension: String,
-}
-
-/// The camera the last frame drew the world from: its position, the view's
-/// yaw and pitch (a third person view facing the player already turned
-/// round) and the vertical field of view in degrees.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Camera {
-    pub pos: [f64; 3],
-    pub yaw: f32,
-    pub pitch: f32,
-    pub fov: f32,
 }
 
 /// What a hook draws, in GUI pixels: a filled `[x, y, w, h]` in ARGB, or a
@@ -215,90 +186,101 @@ pub struct DeathTracker {
     awaiting: bool,
 }
 
-/// Everything the mod keeps, on the window's thread.
+/// Everything the mod keeps.
 #[derive(Debug)]
 pub struct State {
-    /// The world or server the waypoints belong to, and their folder.
-    pub world: Option<String>,
-    pub dir: Option<PathBuf>,
+    /// The world or server whose waypoints are loaded.
+    pub world: Option<World>,
     pub waypoints: Vec<Waypoint>,
+    /// The waypoints changed and are not written yet.
+    pub unsaved: bool,
     pub mode: Mode,
     pub filter: Filter,
     pub scroll: usize,
     /// The row whose Delete was clicked once and asks to be clicked again.
     pub confirm_delete: Option<usize>,
-    /// The character of the key that opened the screen, which arrives right
-    /// after the screen opened and must not be typed into it.
-    pub skip_char: Option<char>,
+    /// The create key was pressed on the list: its character arrives right
+    /// after and must not be typed into the form it opened.
+    pub skip_char: bool,
     pub close_requested: bool,
-    /// Labels in the world on or off (Options > Mods), read once.
-    pub labels: Option<bool>,
-    /// Death waypoints on or off (Options > Mods), read once.
-    pub deaths: Option<bool>,
     pub tracker: DeathTracker,
-    /// The game's view when the last label frame was drawn (`label_camera`).
-    pub seen_view: Option<Camera>,
+    /// What the screen drew last can be clicked.
+    widgets: Vec<Widget>,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
             world: None,
-            dir: None,
             waypoints: Vec::new(),
+            unsaved: false,
             mode: Mode::Closed,
             filter: Filter::All,
             scroll: 0,
             confirm_delete: None,
-            skip_char: None,
+            skip_char: false,
             close_requested: false,
-            labels: None,
-            deaths: None,
             tracker: DeathTracker::default(),
-            seen_view: None,
+            widgets: Vec::new(),
         }
     }
 }
 
-thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State::default());
+/// A single player world or a server, as its waypoint file is named.
+#[derive(Clone, Debug, PartialEq)]
+pub struct World {
+    /// `world-<save folder>` or `server-<address>`.
+    pub key: String,
+    /// The other name version 1 may have kept its file under.
+    pub old: OldName,
 }
 
-/// Runs `f` on the mod's state. Hooks call it without calling back into the
-/// game inside, so it is never borrowed twice.
-pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    STATE.with(|s| f(&mut s.borrow_mut()))
+#[derive(Clone, Debug, PartialEq)]
+pub enum OldName {
+    /// None: `World::key` is the only name.
+    Same,
+    /// Version 1 named a world by its display name once the save had an
+    /// icon, and by its folder until then.
+    Key(String),
+    /// Version 1 named a friend's world by the whole invite code. The game
+    /// shows mods only its first half, which this is, in lowercase.
+    Invite(String),
 }
 
-/// `Waypoints 1.1.2`, as Options > Mods lists it.
-pub fn title() -> String {
-    format!("{NAME} {VERSION}")
+impl World {
+    /// The single player world in save folder `folder`, shown as `name`.
+    pub fn single_player(folder: &str, name: Option<&str>) -> Self {
+        Self {
+            key: format!("world-{folder}"),
+            old: match name {
+                Some(name) if name != folder => OldName::Key(format!("world-{name}")),
+                _ => OldName::Same,
+            },
+        }
+    }
+
+    /// The server at `address`, as typed.
+    pub fn server(address: &str) -> Self {
+        let address = address.trim().to_lowercase();
+        let invite = address
+            .strip_prefix("friend's world (")
+            .and_then(|rest| rest.strip_suffix("-****)"));
+        Self {
+            old: invite.map_or(OldName::Same, |code| OldName::Invite(code.to_owned())),
+            key: format!("server-{address}"),
+        }
+    }
 }
 
-/// The keys Options > Mods lists: name, label and default key.
-pub fn keys() -> Vec<[String; 3]> {
-    vec![
-        [KEY_CREATE.into(), "Create waypoint".into(), DEFAULT_CREATE.into()],
-        [KEY_LIST.into(), "Waypoint list".into(), DEFAULT_LIST.into()],
-    ]
-}
-
-/// The waypoints of a server, by its address as typed.
-pub fn server_key(address: &str) -> String {
-    format!("server-{}", address.trim().to_lowercase())
-}
-
-/// The waypoints of a single player world, by its save folder.
-pub fn world_key(folder: &str) -> String {
-    format!("world-{folder}")
-}
-
-/// The letter a key name types (`key.keyboard.n` types `n`), if it is one.
-pub fn key_char(key: &str) -> Option<char> {
-    let last = key.strip_prefix("key.keyboard.")?;
-    let mut chars = last.chars();
-    let c = chars.next()?;
-    chars.next().is_none().then_some(c)
+/// Whether version 1's `file` is that of a friend's world whose invite code
+/// starts with `half` (`server-friend_k7qm-3xpd.txt` for `k7qm`).
+pub fn is_invite_file(file: &str, half: &str) -> bool {
+    file.strip_prefix("server-friend_")
+        .and_then(|rest| rest.strip_suffix(".txt")?.strip_prefix(half))
+        .is_some_and(|rest| {
+            let rest = rest.strip_prefix(['-', '_']).unwrap_or(rest);
+            rest.len() == half.len() && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 // ---- Storage ---------------------------------------------------------------
@@ -434,62 +416,12 @@ fn centre(w: &Waypoint) -> [f64; 3] {
     ]
 }
 
-// ---- Projection ------------------------------------------------------------
-
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-/// Where the player looks: yaw 0 faces south (+Z), 90 west; pitch 90 down.
-pub fn forward(yaw: f32, pitch: f32) -> [f64; 3] {
-    let (y, p) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
-    [-y.sin() * p.cos(), -p.sin(), y.cos() * p.cos()]
-}
-
-/// The camera's forward, right and up. Right comes from the yaw alone, so
-/// looking straight up or down still has one.
-fn basis(yaw: f32, pitch: f32) -> ([f64; 3], [f64; 3], [f64; 3]) {
-    let f = forward(yaw, pitch);
-    let y = f64::from(yaw).to_radians();
-    let r = [-y.cos(), 0.0, -y.sin()];
-    (f, r, cross(r, f))
-}
-
-/// `point` on a `size` screen, as the world's perspective projection draws
-/// it (vertical `fov`, the screen's aspect); None behind the camera.
-pub fn project(
-    camera: [f64; 3],
-    view: ([f64; 3], [f64; 3], [f64; 3]),
-    fov: f32,
-    point: [f64; 3],
-    size: [f32; 2],
-) -> Option<[f32; 2]> {
-    let (f, r, u) = view;
-    let d = sub(point, camera);
-    let z = dot(d, f);
-    if z < 0.05 || size[1] <= 0.0 {
-        return None;
-    }
-    let t = (f64::from(fov).to_radians() / 2.0).tan();
-    let aspect = f64::from(size[0]) / f64::from(size[1]);
-    let nx = dot(d, r) / (z * t * aspect);
-    let ny = dot(d, u) / (z * t);
-    Some([
-        ((nx + 1.0) / 2.0 * f64::from(size[0])) as f32,
-        ((1.0 - ny) / 2.0 * f64::from(size[1])) as f32,
-    ])
 }
 
 // ---- Drawing helpers -------------------------------------------------------
@@ -568,33 +500,18 @@ impl State {
     pub fn reset(&mut self) {
         self.mode = Mode::Closed;
         self.confirm_delete = None;
-        self.skip_char = None;
+        self.skip_char = false;
+        self.widgets.clear();
     }
 
-    /// Switches to world `key`'s waypoints, read from `dir`, when it changed.
-    pub fn load_world(&mut self, key: Option<String>, dir: PathBuf) {
-        if self.world == key {
-            return;
-        }
-        self.waypoints = key
-            .as_deref()
-            .and_then(|k| std::fs::read_to_string(dir.join(world_file(k))).ok())
-            .map(|t| decode(&t))
-            .unwrap_or_default();
-        self.world = key;
-        self.dir = Some(dir);
+    /// Switches to `world` with its `waypoints`, or to none.
+    pub fn enter(&mut self, world: Option<World>, waypoints: Vec<Waypoint>) {
+        self.world = world;
+        self.waypoints = waypoints;
+        self.unsaved = false;
         self.scroll = 0;
         self.tracker = DeathTracker::default();
         self.reset();
-    }
-
-    /// Writes the current world's waypoints.
-    pub fn persist(&self) {
-        let (Some(dir), Some(key)) = (&self.dir, &self.world) else {
-            return;
-        };
-        let _ = std::fs::create_dir_all(dir)
-            .and_then(|()| std::fs::write(dir.join(world_file(key)), encode(&self.waypoints)));
     }
 
     fn default_name(&self) -> String {
@@ -643,7 +560,7 @@ impl State {
         if matches!(self.mode, Mode::Edit(_)) {
             self.close();
         }
-        self.persist();
+        self.unsaved = true;
         true
     }
 
@@ -664,7 +581,7 @@ impl State {
             if std::mem::take(&mut self.tracker.awaiting) {
                 if let Some(w) = self.waypoints.iter_mut().rev().find(|w| w.death) {
                     (w.dimension, w.pos) = spot.clone();
-                    self.persist();
+                    self.unsaved = true;
                 }
             } else {
                 self.add_death(on, spot.clone());
@@ -677,7 +594,7 @@ impl State {
     }
 
     /// The create form, filled in with where the player stands.
-    pub fn open_create(&mut self, here: &Here, from_list: bool, skip: Option<char>) {
+    pub fn open_create(&mut self, here: &Here, from_list: bool) {
         let block = here.pos.map(|v| v.floor() as i32);
         self.mode = Mode::Edit(Editor {
             index: None,
@@ -691,13 +608,11 @@ impl State {
             error: None,
             suggested: true,
         });
-        self.skip_char = skip;
     }
 
-    pub fn open_list(&mut self, skip: Option<char>) {
+    pub fn open_list(&mut self) {
         self.mode = Mode::List;
         self.confirm_delete = None;
-        self.skip_char = skip;
     }
 
     fn open_edit(&mut self, index: usize) {
@@ -731,7 +646,7 @@ impl State {
     /// The game's screen is (`ours`) or isn't the mod's: forget an open
     /// screen the game closed (Escape, another screen).
     pub fn sync_open(&mut self, ours: bool) {
-        self.skip_char = None;
+        self.skip_char = false;
         if !ours && self.mode != Mode::Closed {
             self.reset();
         }
@@ -787,7 +702,7 @@ impl State {
             Some(i) => self.waypoints[i] = waypoint,
             None => self.waypoints.push(waypoint),
         }
-        self.persist();
+        self.unsaved = true;
         self.leave_editor(from_list);
     }
 
@@ -799,7 +714,7 @@ impl State {
         self.confirm_delete = None;
         if index < self.waypoints.len() {
             self.waypoints.remove(index);
-            self.persist();
+            self.unsaved = true;
         }
     }
 
@@ -811,7 +726,7 @@ impl State {
         match action {
             Action::NewWaypoint => {
                 if let Some(here) = here {
-                    self.open_create(here, true, None);
+                    self.open_create(here, true);
                 }
             }
             Action::Filter(filter) => {
@@ -821,7 +736,7 @@ impl State {
             Action::Toggle(i) => {
                 if let Some(w) = self.waypoints.get_mut(i) {
                     w.hidden = !w.hidden;
-                    self.persist();
+                    self.unsaved = true;
                 }
             }
             Action::Edit(i) => self.open_edit(i),
@@ -875,7 +790,8 @@ impl State {
                 k if k == list_key => self.close(),
                 k if k == create_key => {
                     if let Some(here) = here {
-                        self.open_create(here, true, key_char(k));
+                        self.open_create(here, true);
+                        self.skip_char = true;
                     }
                 }
                 _ => {}
@@ -911,9 +827,7 @@ impl State {
 
     /// A character typed over the mod's screen.
     pub fn char_typed(&mut self, c: char) {
-        if let Some(skip) = self.skip_char.take()
-            && skip.eq_ignore_ascii_case(&c)
-        {
+        if std::mem::take(&mut self.skip_char) {
             return;
         }
         let Mode::Edit(editor) = &mut self.mode else {
@@ -945,42 +859,27 @@ impl State {
         }
     }
 
-    /// The camera to place labels from. The HUD is drawn before the game
-    /// notes the frame's camera, so `drawn` is the last frame's and trails a
-    /// turning view; `view` is this frame's. A mod's camera (freecam, freelook)
-    /// replaces `view`, which shows as a last `view` that isn't what was drawn:
-    /// then only `drawn` is right.
-    pub fn label_camera(&mut self, drawn: Camera, view: Camera) -> Camera {
-        let followed = self
-            .seen_view
-            .is_some_and(|v| v.pos == drawn.pos && v.yaw == drawn.yaw && v.pitch == drawn.pitch);
-        self.seen_view = Some(view);
-        if followed { view } else { drawn }
-    }
-
     /// The labels of this dimension's visible waypoints, far ones first so
     /// near ones draw over them.
     /// Distances are from the player's feet (`player`), as the list shows them.
-    /// Labels land on whole screen pixels, `step` GUI pixels apart.
+    /// `project` answers where a point of the world is on the `size` screen,
+    /// None behind the camera. Labels land on whole screen pixels, `step` GUI
+    /// pixels apart.
     pub fn labels(
         &self,
-        camera: Camera,
         player: [f64; 3],
         dimension: &str,
         size: [f32; 2],
         step: f32,
+        project: &dyn Fn([f64; 3]) -> Option<[f32; 2]>,
         measure: &dyn Fn(&str) -> f32,
     ) -> Vec<Draw> {
-        if !self.labels.unwrap_or(true) {
-            return Vec::new();
-        }
-        let view = basis(camera.yaw, camera.pitch);
         let mut shown: Vec<(f64, [f32; 2], &Waypoint)> = self
             .waypoints
             .iter()
             .filter(|w| !w.hidden && w.dimension == dimension)
             .filter_map(|w| {
-                let at = project(camera.pos, view, camera.fov, centre(w), size)?;
+                let at = project(centre(w))?;
                 let on_screen = at[0] >= 0.0 && at[0] <= size[0] && at[1] >= 0.0 && at[1] <= size[1];
                 on_screen.then(|| (distance(player, centre(w)), at, w))
             })
@@ -1005,27 +904,41 @@ impl State {
         draws
     }
 
-    /// The open screen's drawing and clickable areas, for a `size` GUI.
+    /// The open screen's drawing for a `size` GUI; `click` finds its buttons.
     pub fn screen(
         &mut self,
         size: [f32; 2],
         mouse: [f32; 2],
         here: Option<&Here>,
         measure: &dyn Fn(&str) -> f32,
-    ) -> (Vec<Draw>, Vec<Widget>) {
+    ) -> Vec<Draw> {
         let mut out = Out {
             draws: Vec::new(),
             widgets: Vec::new(),
             mouse,
             measure,
         };
-        out.fill([0.0, 0.0, size[0], size[1]], SHADE);
+        if self.mode != Mode::Closed {
+            out.fill([0.0, 0.0, size[0], size[1]], SHADE);
+        }
         match self.mode.clone() {
             Mode::Closed => {}
             Mode::List => self.draw_list(&mut out, size, here),
             Mode::Edit(editor) => draw_editor(&mut out, size, &editor),
         }
-        (out.draws, out.widgets)
+        self.widgets = out.widgets;
+        out.draws
+    }
+
+    /// The button under `at` does its thing, the last drawn winning.
+    pub fn click(&mut self, at: [f32; 2], here: Option<&Here>) {
+        let hit = self.widgets.iter().rposition(|w| inside(w.rect, at));
+        if let Some(i) = hit {
+            let action = self.widgets.swap_remove(i).action;
+            // The next frame draws what there is to click after this.
+            self.widgets.clear();
+            self.act(action, here);
+        }
     }
 
     fn draw_list(&mut self, out: &mut Out<'_>, size: [f32; 2], here: Option<&Here>) {
@@ -1209,31 +1122,12 @@ fn text_field(out: &mut Out<'_>, rect: [f32; 4], text: &str, focused: bool, fiel
     });
 }
 
-/// The widget under `at`, the last drawn winning.
-pub fn hit(widgets: &[Widget], at: [f32; 2]) -> Option<Action> {
-    widgets
-        .iter()
-        .rev()
-        .find(|w| inside(w.rect, at))
-        .map(|w| w.action.clone())
-}
-
-/// A setting that is on unless it says `false`.
-pub fn read_on(stored: Option<String>) -> bool {
-    stored.is_none_or(|v| v.trim() != "false")
-}
-
-pub fn labels_label(on: bool) -> String {
-    format!("Labels in the world: {}", if on { "ON" } else { "OFF" })
-}
-
-pub fn deaths_label(on: bool) -> String {
-    format!("Waypoint on death: {}", if on { "ON" } else { "OFF" })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DEFAULT_CREATE: &str = "key.keyboard.n";
+    const DEFAULT_LIST: &str = "key.keyboard.m";
 
     fn here(dim: &str) -> Here {
         Here {
@@ -1271,11 +1165,27 @@ mod tests {
     }
 
     #[test]
-    fn keys_name_servers_and_worlds() {
-        assert_eq!(server_key(" Play.Example.net:25565 "), "server-play.example.net:25565");
-        assert_eq!(world_key("New World"), "world-New World");
-        assert_eq!(title(), format!("Waypoints {VERSION}"));
-        assert_eq!(keys()[0][2], DEFAULT_CREATE);
+    fn worlds_and_servers_keep_the_names_of_version_1() {
+        let file = |world: World| world_file(&world.key);
+        assert_eq!(World::server(" Play.Example.net:25565 ").key, "server-play.example.net:25565");
+        assert_eq!(file(World::server("play.example.net")), "server-play.example.net.txt");
+        let world = World::single_player("New World (8)", Some("New World"));
+        assert_eq!(world.old, OldName::Key("world-New World".into()));
+        assert_eq!(file(world), "world-New_World__8_.txt");
+        assert_eq!(World::single_player("Home", Some("Home")).old, OldName::Same);
+        assert_eq!(World::single_player("Home", None).old, OldName::Same);
+    }
+
+    #[test]
+    fn a_friends_world_finds_the_file_of_its_invite_code() {
+        assert_eq!(World::server("Friend's world (K7QM-****)").old, OldName::Invite("k7qm".into()));
+        assert_eq!(World::server("Friend's world").old, OldName::Same);
+        assert_eq!(World::server("play.example.net").old, OldName::Same);
+        assert!(is_invite_file(&world_file("server-friend:k7qm-3xpd"), "k7qm"));
+        assert!(is_invite_file(&world_file("server-friend:k7qm3xpd"), "k7qm"));
+        assert!(!is_invite_file(&world_file("server-friend:k7qn-3xpd"), "k7qm"));
+        assert!(!is_invite_file(&world_file("server-friend:k7qm3xpdlongcode"), "k7qm"));
+        assert!(!is_invite_file("server-play.example.net.txt", "k7qm"));
     }
 
     #[test]
@@ -1290,37 +1200,12 @@ mod tests {
         assert_eq!(dimension_label("mymod:deep_dark"), "deep dark");
         assert_eq!(distance_text(4.4), "4 m");
         assert_eq!(distance_text(1530.0), "1.5 km");
-        assert_eq!(key_char("key.keyboard.n"), Some('n'));
-        assert_eq!(key_char("key.keyboard.f1"), None);
-    }
-
-    #[test]
-    fn projection_puts_what_is_ahead_in_the_middle() {
-        let size = [400.0, 200.0];
-        let view = basis(0.0, 0.0);
-        // Facing south: a point straight ahead is in the centre...
-        let c = project([0.0; 3], view, 70.0, [0.0, 0.0, 10.0], size).unwrap();
-        assert!((c[0] - 200.0).abs() < 0.01 && (c[1] - 100.0).abs() < 0.01);
-        // ...east (+X) is on the left, up is up, behind is nothing.
-        let e = project([0.0; 3], view, 70.0, [3.0, 2.0, 10.0], size).unwrap();
-        assert!(e[0] < 200.0 && e[1] < 100.0);
-        assert!(project([0.0; 3], view, 70.0, [0.0, 0.0, -5.0], size).is_none());
-        // Looking straight down still has a right vector.
-        let down = basis(0.0, 90.0);
-        let below = project([0.0; 3], down, 70.0, [0.0, -10.0, 0.0], size).unwrap();
-        assert!((below[0] - 200.0).abs() < 0.01 && (below[1] - 100.0).abs() < 0.01);
-        // The edge of the vertical field of view is the screen's edge.
-        let t = (35f64).to_radians().tan();
-        let top = project([0.0; 3], view, 70.0, [0.0, 10.0 * t, 10.0], size).unwrap();
-        assert!(top[1].abs() < 0.01);
     }
 
     #[test]
     fn create_list_edit_hide_delete() {
         let mut s = State::default();
-        s.open_create(&here(OVERWORLD), false, Some('n'));
-        // The opening key's character is not typed.
-        s.char_typed('n');
+        s.open_create(&here(OVERWORLD), false);
         s.char_typed('!');
         // Typing replaces the suggested name.
         let Mode::Edit(e) = &s.mode else { panic!() };
@@ -1338,10 +1223,11 @@ mod tests {
         assert_eq!(s.waypoints[0].name, "Home");
         assert_eq!(s.waypoints[0].color, 0x5555FF);
         assert!(s.take_close());
+        assert!(std::mem::take(&mut s.unsaved));
 
-        s.open_list(None);
+        s.open_list();
         s.act(Action::Toggle(0), None);
-        assert!(s.waypoints[0].hidden);
+        assert!(s.waypoints[0].hidden && s.unsaved);
         s.act(Action::Edit(0), None);
         s.act(Action::CycleDimension, None);
         s.act(Action::Save, None);
@@ -1355,9 +1241,20 @@ mod tests {
     }
 
     #[test]
+    fn the_create_key_on_the_list_is_not_typed_into_the_form() {
+        let mut s = State::default();
+        s.open_list();
+        s.key(DEFAULT_CREATE, false, Some(&here(OVERWORLD)), DEFAULT_LIST, DEFAULT_CREATE);
+        s.char_typed('n');
+        s.char_typed('n');
+        let Mode::Edit(e) = &s.mode else { panic!() };
+        assert_eq!(e.name, "n");
+    }
+
+    #[test]
     fn bad_coordinates_are_refused() {
         let mut s = State::default();
-        s.open_create(&here(OVERWORLD), true, None);
+        s.open_create(&here(OVERWORLD), true);
         s.act(Action::Focus(Field::Y), None);
         s.key("key.keyboard.delete", false, None, DEFAULT_LIST, DEFAULT_CREATE);
         s.act(Action::Save, None);
@@ -1377,28 +1274,33 @@ mod tests {
             hidden: false,
             death: false,
         });
-        s.open_list(None);
-        let (draws, widgets) = s.screen([480.0, 270.0], [0.0, 0.0], Some(&here(OVERWORLD)), &measure);
-        assert!(draws.iter().any(|d| matches!(d, Draw::Text(t, _, _, _) if t == "Overworld")));
-        let edit = widgets.iter().find(|w| w.action == Action::Edit(0)).unwrap();
-        let at = [edit.rect[0] + 1.0, edit.rect[1] + 1.0];
-        assert_eq!(hit(&widgets, at), Some(Action::Edit(0)));
+        s.open_list();
+        let size = [480.0, 270.0];
+        let draws = s.screen(size, [0.0, 0.0], Some(&here(OVERWORLD)), &measure);
+        assert!(draws.iter().any(|d| matches!(d, Draw::Text(t, ..) if t == "Overworld")));
+        let at = |s: &State, action: Action| {
+            let w = s.widgets.iter().find(|w| w.action == action).unwrap();
+            [w.rect[0] + 1.0, w.rect[1] + 1.0]
+        };
+        let edit = at(&s, Action::Edit(0));
+        s.click(edit, None);
+        assert!(matches!(s.mode, Mode::Edit(_)));
+        // A second click before the form is drawn hits nothing.
+        s.click(edit, None);
 
-        s.act(Action::Edit(0), None);
-        let (_, widgets) = s.screen([480.0, 270.0], [0.0, 0.0], None, &measure);
-        assert!(widgets.iter().any(|w| w.action == Action::Color(0xFF55FF)));
-        assert!(widgets.iter().any(|w| w.action == Action::Save));
+        s.screen(size, [0.0, 0.0], None, &measure);
+        let pink = at(&s, Action::Color(0xFF55FF));
+        s.click(pink, None);
+        s.screen(size, [0.0, 0.0], None, &measure);
+        let save = at(&s, Action::Save);
+        s.click(save, None);
+        assert_eq!(s.waypoints[0].color, 0xFF55FF);
+        assert_eq!(s.mode, Mode::List);
     }
 
     #[test]
     fn labels_show_only_visible_waypoints_of_this_dimension() {
         let mut s = State::default();
-        let camera = Camera {
-            pos: [0.5, 65.62, 0.5],
-            yaw: 0.0,
-            pitch: 0.0,
-            fov: 70.0,
-        };
         let mk = |name: &str, dim: &str, hidden| Waypoint {
             name: name.into(),
             pos: [0, 65, 20],
@@ -1408,7 +1310,10 @@ mod tests {
             death: false,
         };
         s.waypoints = vec![mk("A", OVERWORLD, false), mk("B", OVERWORLD, true), mk("C", NETHER, false)];
-        let draws = s.labels(camera, [0.5, 64.0, 0.5], OVERWORLD, [480.0, 270.0], 1.0, &measure);
+        let labels = |project: &dyn Fn([f64; 3]) -> Option<[f32; 2]>| {
+            s.labels([0.5, 64.0, 0.5], OVERWORLD, [480.0, 270.0], 1.0, project, &measure)
+        };
+        let draws = labels(&|_| Some([240.0, 100.0]));
         let texts: Vec<&str> = draws
             .iter()
             .filter_map(|d| match d {
@@ -1417,8 +1322,8 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["A", "20 m"]);
-        s.labels = Some(false);
-        assert!(s.labels(camera, [0.5, 64.0, 0.5], OVERWORLD, [480.0, 270.0], 1.0, &measure).is_empty());
+        assert!(labels(&|_| None).is_empty(), "behind the camera");
+        assert!(labels(&|_| Some([481.0, 100.0])).is_empty(), "past the edge");
     }
 
     fn spot(x: i32) -> Spot {
@@ -1427,7 +1332,7 @@ mod tests {
 
     fn played() -> State {
         let mut s = State::default();
-        s.world = Some("world-test".into());
+        s.world = Some(World::single_player("test", None));
         s.track_death(true, false, None, None);
         s
     }
@@ -1481,7 +1386,7 @@ mod tests {
     #[test]
     fn joining_a_world_is_not_a_death() {
         let mut s = State::default();
-        s.world = Some("world-test".into());
+        s.world = Some(World::single_player("test", None));
         s.track_death(true, false, Some(&spot(3)), Some(&here(OVERWORLD)));
         s.track_death(true, false, Some(&spot(3)), Some(&here(OVERWORLD)));
         assert!(s.waypoints.is_empty());
@@ -1490,7 +1395,7 @@ mod tests {
     #[test]
     fn joining_a_world_while_dead_marks_it_once_and_waits_for_nothing() {
         let mut s = State::default();
-        s.world = Some("world-test".into());
+        s.world = Some(World::single_player("test", None));
         let lying = (OVERWORLD.to_owned(), [10, 64, -4]);
         s.track_death(true, true, Some(&lying), Some(&here(OVERWORLD)));
         assert_eq!(names(&s), ["Death 1"]);
@@ -1540,40 +1445,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_are_on_unless_turned_off() {
-        assert!(read_on(None));
-        assert!(!read_on(Some("false".into())));
-        assert_eq!(deaths_label(false), "Waypoint on death: OFF");
-    }
-
-    fn camera(yaw: f32) -> Camera {
-        Camera {
-            pos: [0.5, 65.62, 0.5],
-            yaw,
-            pitch: 0.0,
-            fov: 70.0,
-        }
-    }
-
-    #[test]
-    fn labels_follow_this_frames_view() {
-        let mut s = State::default();
-        // Nothing to compare with yet: what the world was drawn from.
-        assert_eq!(s.label_camera(camera(0.0), camera(10.0)), camera(0.0));
-        // The last view is what was drawn: the game's view is the camera.
-        assert_eq!(s.label_camera(camera(10.0), camera(25.0)), camera(25.0));
-    }
-
-    #[test]
-    fn labels_stay_with_a_mods_camera() {
-        let mut s = State::default();
-        s.label_camera(camera(0.0), camera(0.0));
-        // A freecam drew from 90 while the player's own view stays at 0.
-        assert_eq!(s.label_camera(camera(90.0), camera(0.0)), camera(90.0));
-        assert_eq!(s.label_camera(camera(95.0), camera(0.0)), camera(95.0));
-    }
-
-    #[test]
     fn labels_land_on_whole_screen_pixels() {
         let mut s = State::default();
         s.waypoints = vec![Waypoint {
@@ -1584,7 +1455,14 @@ mod tests {
             hidden: false,
             death: false,
         }];
-        let draws = s.labels(camera(0.0), [0.5, 64.0, 0.5], OVERWORLD, [480.0, 270.0], 0.5, &measure);
+        let draws = s.labels(
+            [0.5, 64.0, 0.5],
+            OVERWORLD,
+            [480.0, 270.0],
+            0.5,
+            &|_| Some([133.37, 90.21]),
+            &measure,
+        );
         for draw in &draws {
             let [x, y] = match draw {
                 Draw::Fill(rect, _) => [rect[0], rect[1]],
